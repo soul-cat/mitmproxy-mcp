@@ -93,11 +93,12 @@ class MitmController:
         self.recorder = TrafficRecorder(self.scope_manager)
         self.interceptor = TrafficInterceptor()
         self.running = False
-        self.port = 8080
+        self.port = 8888
         self.session_variables = {}
         self.dump_file = dump_file
         self.cli_upstream_proxy: Optional[str] = None
-        self.default_port = 8080
+        self.default_port = 8888
+        self.default_socks_port = 8889
         self.default_host = "127.0.0.1"
         self.default_web = False
         self.default_web_port = 8081
@@ -121,7 +122,7 @@ class MitmController:
 
     async def start(
         self,
-        port: int = 8080,
+        port: int = 8888,
         host: str = "127.0.0.1",
         dump_file: Optional[str] = None,
         upstream_proxy: Optional[str] = None,
@@ -129,11 +130,16 @@ class MitmController:
         web_port: int = 8081,
         web_host: str = "127.0.0.1",
         boringfail: Optional[bool] = None,
+        socks_port: Optional[int] = None,
     ):
         if self.running:
             return "MITM is already running."
 
+        if socks_port is None:
+            socks_port = self.default_socks_port
         _validate_listen_port(port)
+        if socks_port:
+            _validate_listen_port(socks_port)
         if web:
             _validate_listen_port(web_port)
         if not self.allow_remote_bind and not _is_loopback_host(host):
@@ -148,14 +154,18 @@ class MitmController:
             )
         if web and port == web_port:
             return f"The proxy and the web UI can't share port {port}."
+        if socks_port and (socks_port == port or (web and socks_port == web_port)):
+            return f"The HTTP proxy, SOCKS5 proxy and web UI can't share port {socks_port}."
 
         self.port = port
-        opts = options.Options(listen_host=host, listen_port=port)
-
+        modes = [f"regular@{port}"]
         up_proxy = upstream_proxy or self.cli_upstream_proxy
         if up_proxy:
-            opts.update(mode=f"upstream:{up_proxy}")
+            modes = [f"upstream:{up_proxy}@{port}"]
             logger.info("upstream_proxy_configured", url=up_proxy)
+        if socks_port:
+            modes.append(f"socks5@{socks_port}")
+        opts = options.Options(listen_host=host, listen_port=port, mode=modes)
 
         if web:
             self.master = McpWebMaster(opts, with_termlog=False)
@@ -216,6 +226,8 @@ class MitmController:
         import socket
 
         binds = [("proxy", host, port)]
+        if socks_port:
+            binds.append(("SOCKS5 proxy", host, socks_port))
         if web:
             binds.append(("web UI", web_host, web_port))
         for label, bind_host, bind_port in binds:
@@ -238,9 +250,14 @@ class MitmController:
         self.proxy_task = asyncio.create_task(self.master.run())
         self.proxy_task.add_done_callback(self._proxy_task_done)
         self.running = True
-        self.web_url = self.master.web_url if web else None
-        logger.info("proxy_started", host=host, port=port, web=web)
+        await self._wait_until_listening()
+        self.web_url = self.master.web_url if (web and self.master) else None
+        logger.info(
+            "proxy_started", host=host, port=port, socks_port=socks_port, web=web
+        )
         msg = f"Started proxy on port {port}"
+        if socks_port:
+            msg += f" (SOCKS5 on port {socks_port})"
         if save_path:
             msg += f", dumping flows to {save_path}"
         if self.web_url:
@@ -248,6 +265,22 @@ class MitmController:
             if self.web_password:
                 msg += " (protected by the configured web password)"
         return msg
+
+    async def _wait_until_listening(self, timeout: float = 5.0) -> None:
+        """Wait until the proxy servers are bound (or the task died).
+
+        mitmproxy builds its listeners in a background task; stopping before
+        that task finishes would leak the bound sockets, so start() waits.
+        """
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self.running and not self.proxy_task.done():
+            ps_addon = self.master.addons.get("proxyserver") if self.master else None
+            if ps_addon and ps_addon.servers._instances:
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                logger.warning("proxy_start_timeout", timeout=timeout)
+                return
+            await asyncio.sleep(0.05)
 
     def _proxy_task_done(self, task: asyncio.Task) -> None:
         """Observe unexpected proxy task failures and clear stale state."""
@@ -473,6 +506,7 @@ async def _lifespan(_server: FastMCP):
                 web_port=controller.default_web_port,
                 web_host=controller.default_web_host,
                 boringfail=controller.default_boringfail,
+                socks_port=controller.default_socks_port,
             )
             if not controller.running:
                 raise RuntimeError(f"Proxy auto-start failed: {result}")
@@ -498,12 +532,13 @@ async def start_proxy(
     web_port: Optional[int] = None,
     web_host: Optional[str] = None,
     boringfail: Optional[bool] = None,
+    socks_port: Optional[int] = None,
 ) -> str:
     """
     Start the mitmproxy instance.
     Args:
-        port: Port to listen on. Omit to use the server's configured default
-            (--port / MITMPROXY_PORT, else 8080).
+        port: HTTP(S) proxy port. Omit to use the server's configured default
+            (--port / MITMPROXY_PORT, else 8888).
         host: Host to listen on. Omit to use the server's configured default
             (--host / MITMPROXY_HOST, else 127.0.0.1). A non-loopback host needs
             --allow-remote-bind.
@@ -520,6 +555,8 @@ async def start_proxy(
         boringfail: Serve the CVE-2026-114015 malformed-leaf chain (requires a
             mitmproxy build with the boringfail addon). Omit to use the configured
             default (--boringfail / MITMPROXY_BORINGFAIL).
+        socks_port: SOCKS5 proxy port. Omit to use the configured default
+            (--socks-port / MITMPROXY_SOCKS_PORT, else 8889). Pass 0 to disable.
     """
     if web is None:
         web = controller.default_web or web_port is not None or web_host is not None
@@ -533,6 +570,11 @@ async def start_proxy(
             web_port=web_port if web_port is not None else controller.default_web_port,
             web_host=web_host if web_host is not None else controller.default_web_host,
             boringfail=boringfail,
+            socks_port=(
+                socks_port
+                if socks_port is not None
+                else controller.default_socks_port
+            ),
         )
     except Exception as e:
         logger.error("proxy_start_failed", error=str(e))
@@ -1552,6 +1594,12 @@ def _parse_port(value: str) -> int:
     return port
 
 
+def _parse_socks_port(value: str) -> int:
+    if str(value).strip() == "0":
+        return 0
+    return _parse_port(value)
+
+
 def start():
     """Entry point for running the server directly."""
     import argparse
@@ -1572,9 +1620,16 @@ def start():
     parser.add_argument(
         "--port",
         type=_parse_port,
-        default=_parse_port(os.environ.get("MITMPROXY_PORT", "8080")),
-        help="Default proxy listen port used by start_proxy and --auto-start "
-        "(default 8080). Can also be set via MITMPROXY_PORT env var.",
+        default=_parse_port(os.environ.get("MITMPROXY_PORT", "8888")),
+        help="Default HTTP(S) proxy listen port used by start_proxy and --auto-start "
+        "(default 8888). Can also be set via MITMPROXY_PORT env var.",
+    )
+    parser.add_argument(
+        "--socks-port",
+        type=_parse_socks_port,
+        default=_parse_socks_port(os.environ.get("MITMPROXY_SOCKS_PORT", "8889")),
+        help="Default SOCKS5 proxy listen port (default 8889; 0 disables it). "
+        "Can also be set via MITMPROXY_SOCKS_PORT env var.",
     )
     parser.add_argument(
         "--host",
@@ -1639,6 +1694,7 @@ def start():
     # start_proxy() and --auto-start fall back to these when no port is passed,
     # so a wrapper can pin a per-agent port that the browser also targets.
     controller.default_port = args.port
+    controller.default_socks_port = args.socks_port
     controller.default_host = args.host
     controller.default_web = args.web
     controller.default_web_port = args.web_port
