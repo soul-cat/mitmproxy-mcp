@@ -106,6 +106,7 @@ class MitmController:
         self.web_url: Optional[str] = None
         self.auto_start = False
         self.allow_remote_bind = False
+        self.default_boringfail = False
         self._stopping = False
 
     def _get_verify_param(self, verify_override: Optional[bool] = None) -> Any:
@@ -127,6 +128,7 @@ class MitmController:
         web: bool = False,
         web_port: int = 8081,
         web_host: str = "127.0.0.1",
+        boringfail: Optional[bool] = None,
     ):
         if self.running:
             return "MITM is already running."
@@ -174,6 +176,19 @@ class MitmController:
             )
         self.master.addons.add(self.recorder)
         self.master.addons.add(self.interceptor)
+
+        enable_boringfail = self.default_boringfail if boringfail is None else boringfail
+        if enable_boringfail:
+            # The option is registered by the Boringfail addon, which only exists
+            # in mitmproxy builds carrying the CVE-2026-114015 patch (e.g. PR 8731).
+            if "boringfail" not in opts:
+                self._abort_start()
+                return (
+                    "This mitmproxy build has no boringfail option; "
+                    "install a patched build (mitmproxy PR 8731) to use it."
+                )
+            opts.update(boringfail=True)
+            logger.info("boringfail_enabled")
 
         save_path = dump_file or self.dump_file
         if save_path:
@@ -257,6 +272,18 @@ class MitmController:
             logger.error("proxy_task_failed", error=str(error))
         else:
             logger.warning("proxy_stopped_unexpectedly")
+
+    def _abort_start(self) -> None:
+        """Drop a half-built master after a failed start option check."""
+        if self.master is not None:
+            try:
+                self.master.shutdown()
+            except Exception:
+                pass
+        self.master = None
+        self.proxy_task = None
+        self.running = False
+        self.web_url = None
 
     async def stop(self):
         if not self.running or not self.master:
@@ -445,6 +472,7 @@ async def _lifespan(_server: FastMCP):
                 web=controller.default_web,
                 web_port=controller.default_web_port,
                 web_host=controller.default_web_host,
+                boringfail=controller.default_boringfail,
             )
             if not controller.running:
                 raise RuntimeError(f"Proxy auto-start failed: {result}")
@@ -469,6 +497,7 @@ async def start_proxy(
     web: Optional[bool] = None,
     web_port: Optional[int] = None,
     web_host: Optional[str] = None,
+    boringfail: Optional[bool] = None,
 ) -> str:
     """
     Start the mitmproxy instance.
@@ -488,6 +517,9 @@ async def start_proxy(
         web_port: Web UI port. Omit for --web-port / MITMPROXY_WEB_PORT, else 8081.
         web_host: Web UI host. Omit for --web-host / MITMPROXY_WEB_HOST, else
             127.0.0.1. A non-loopback host needs --allow-remote-bind.
+        boringfail: Serve the CVE-2026-114015 malformed-leaf chain (requires a
+            mitmproxy build with the boringfail addon). Omit to use the configured
+            default (--boringfail / MITMPROXY_BORINGFAIL).
     """
     if web is None:
         web = controller.default_web or web_port is not None or web_host is not None
@@ -500,6 +532,7 @@ async def start_proxy(
             web=web,
             web_port=web_port if web_port is not None else controller.default_web_port,
             web_host=web_host if web_host is not None else controller.default_web_host,
+            boringfail=boringfail,
         )
     except Exception as e:
         logger.error("proxy_start_failed", error=str(e))
@@ -1584,6 +1617,14 @@ def start():
         "MITMPROXY_WEB_HOST env var.",
     )
     parser.add_argument(
+        "--boringfail",
+        action="store_true",
+        default=_env_flag("MITMPROXY_BORINGFAIL"),
+        help="Enable the CVE-2026-114015 malformed-leaf chain by default "
+        "(requires a mitmproxy build with the boringfail addon). Can also be set "
+        "via MITMPROXY_BORINGFAIL env var.",
+    )
+    parser.add_argument(
         "--web-password",
         default=os.environ.get("MITMPROXY_WEB_PASSWORD") or None,
         help="Static web UI password instead of a random per-start token. A value "
@@ -1605,6 +1646,7 @@ def start():
     controller.web_password = args.web_password
     controller.auto_start = args.auto_start
     controller.allow_remote_bind = args.allow_remote_bind
+    controller.default_boringfail = args.boringfail
 
     mcp.run()
 
